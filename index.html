@@ -96,6 +96,7 @@ function render(){
 }
 
 const G="https://api.groq.com/openai/v1";
+function fetchT(url,opt,ms){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);return fetch(url,{...opt,signal:c.signal}).finally(()=>clearTimeout(t))}
 function getKey(force){
   let k=localStorage.gkey||"";
   if(!k||force){k=(prompt("Paste your Groq API key (gsk_...). It is saved only on this phone.",k)||"").trim();localStorage.gkey=k;}
@@ -105,7 +106,7 @@ async function groq(path,opt){
   const k=getKey();if(!k)throw new Error("Tap Key and add your Groq API key.");
   opt.headers={...(opt.headers||{}),Authorization:"Bearer "+k};
   let r;
-  try{r=await fetch(G+path,opt)}catch{throw new Error("No internet connection. Will retry on the next chunk.")}
+  try{r=await fetchT(G+path,opt,30000)}catch(e){throw new Error(e.name==="AbortError"?"Timed out - slow connection. Try again.":"No internet connection. Will retry on the next chunk.")}
   if(r.status===401)throw new Error("Groq key rejected. Tap Key and paste it again.");
   if(r.status===429)throw new Error("Free-tier rate limit reached. Wait a minute or pause.");
   if(!r.ok){let d="";try{d=(await r.json()).error.message}catch{}throw new Error("Service error ("+r.status+"). "+d)}
@@ -303,8 +304,8 @@ async function toPashto(text){
 async function ttsEleven(text){
   const k=getEKey();if(!k)throw new Error("Tap Key and add your ElevenLabs API key to hear Pashto spoken.");
   let r;
-  try{r=await fetch("https://api.elevenlabs.io/v1/text-to-speech/"+ELEVEN_VOICE+"?output_format=mp3_44100_128",{method:"POST",headers:{"xi-api-key":k,"Content-Type":"application/json",Accept:"audio/mpeg"},body:JSON.stringify({text,model_id:"eleven_v3"})})}
-  catch{throw new Error("Could not reach ElevenLabs (no internet, or the browser blocked it).")}
+  try{r=await fetchT("https://api.elevenlabs.io/v1/text-to-speech/"+ELEVEN_VOICE+"?output_format=mp3_44100_128",{method:"POST",headers:{"xi-api-key":k,"Content-Type":"application/json",Accept:"audio/mpeg"},body:JSON.stringify({text,model_id:"eleven_v3"})},40000)}
+  catch(e){throw new Error(e.name==="AbortError"?"Voice took too long (slow connection).":"Could not reach ElevenLabs (no internet, or the browser blocked it).")}
   if(!r.ok){let d="";try{const j=await r.json();d=j.detail?.message||j.detail?.status||""}catch{}
     if(r.status===401)throw new Error("ElevenLabs refused the key"+(d?" ("+d+")":"")+". Make a new key with Restrict Key turned OFF and paste it via Key.");
     if(r.status===402||/quota|credit/i.test(d))throw new Error("ElevenLabs free credits used up. Pashto text is still shown.");
@@ -313,11 +314,12 @@ async function ttsEleven(text){
 }
 function renderSpeak(){
   const el=$("speak");el.style.fontSize=fs+"px";el.innerHTML="";
-  if(!sitems.length){el.innerHTML='<div class="empty">Tap the mic, say something in Urdu or English, tap again to stop.<br>You will see the Pashto and hear it spoken.</div>';return}
+  if(recording){const b=document.createElement("div");b.className="item";b.style.cssText="border-color:#ef4444;font-weight:700";b.textContent="● Recording... speak now, then tap the mic to stop";el.append(b)}
+  if(!sitems.length){if(!recording)el.innerHTML='<div class="empty">Tap the mic, say something in Urdu or English, tap again to stop.<br>You will see the Pashto and hear it spoken.</div>';return}
   for(const it of sitems){
     const d=document.createElement("div");d.className="item";
     const a=document.createElement("div");a.className="said";a.textContent="You: "+it.said;
-    const p=document.createElement("div");p.className="pst";p.textContent=it.ps||(it.busy?"…":"");
+    const p=document.createElement("div");p.className="pst";p.textContent=it.ps||(it.busy?(it.stage||"…"):"");
     d.append(a,p);
     if(it.url){const b=document.createElement("button");b.className="pl";b.textContent="▶ Play again";
       b.onclick=()=>{new Audio(it.url).play().catch(()=>toast("Could not play audio."))};d.append(b)}
@@ -326,12 +328,12 @@ function renderSpeak(){
   el.scrollTop=el.scrollHeight;
 }
 async function speakProcess(b){
-  const it={said:"…",ps:"",url:null,busy:true};sitems.push(it);renderSpeak();
+  const it={said:"…",ps:"",url:null,busy:true,stage:"Transcribing what you said..."};sitems.push(it);renderSpeak();
   try{
     it.said=await transcribeAny(b);
     if(!it.said){sitems.pop();renderSpeak();toast("Didn't catch that. Try again.");return}
-    renderSpeak();
-    it.ps=await toPashto(it.said);renderSpeak();
+    it.stage="Translating to Pashto...";renderSpeak();
+    it.ps=await toPashto(it.said);it.stage="Making the voice...";renderSpeak();
     const buf=await ttsEleven(it.ps);
     it.url=URL.createObjectURL(new Blob([buf],{type:"audio/mpeg"}));
     try{
@@ -342,7 +344,7 @@ async function speakProcess(b){
   it.busy=false;renderSpeak();
 }
 async function speakToggle(){
-  if(recording){recording=false;render();try{sCtx&&sCtx.resume()}catch{}sRec.stop();return}
+  if(recording){recording=false;render();renderSpeak();try{sCtx&&sCtx.resume()}catch{}sRec.stop();return}
   if(listening)stop();
   if(!getKey())return;
   try{sCtx=sCtx||new (window.AudioContext||window.webkitAudioContext)();await sCtx.resume();}catch{}
@@ -352,7 +354,7 @@ async function speakToggle(){
   sRec.ondataavailable=e=>e.data.size&&sParts.push(e.data);
   sRec.onstop=()=>{sStream.getTracks().forEach(t=>t.stop());const b=new Blob(sParts,{type:sRec.mimeType});
     if(b.size>2000)speakProcess(b);else toast("Didn't catch anything. Try again.")};
-  sRec.start();recording=true;render();buzz(30);
+  sRec.start();recording=true;render();renderSpeak();buzz(30);
 }
 function setMode(m){
   if(listening)stop();

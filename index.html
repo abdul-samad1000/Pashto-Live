@@ -47,7 +47,7 @@ footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:cen
   <button id="l-en">English</button>
   <button id="fm">A−</button><button id="fp">A+</button>
   <button id="dk">Dark</button>
-  <button id="clr">Clear</button>
+  <button id="clr">Clear</button><button id="key">Key</button>
 </div>
 <div id="feed"></div>
 <div id="toast"></div>
@@ -62,7 +62,7 @@ const $=id=>document.getElementById(id);
 const CHUNK_MS=4500;
 let lang=localStorage.lang||"roman", fs=+localStorage.fs||24;
 let items=JSON.parse(localStorage.hist||"[]");
-let listening=false,paused=false,stream=null,chain=Promise.resolve(),wake=null,code=localStorage.code||"";
+let listening=false,paused=false,stream=null,chain=Promise.resolve(),wake=null;
 
 const buzz=ms=>{try{navigator.vibrate&&navigator.vibrate(ms)}catch{}};
 const toast=m=>{$("toast").textContent=m||"";if(m)setTimeout(()=>{if($("toast").textContent===m)$("toast").textContent=""},6000)};
@@ -87,31 +87,55 @@ function render(){
   m.setAttribute("aria-label",listening?"Stop listening":"Start listening");
 }
 
-async function api(path,opt={}){
-  opt.headers={...(opt.headers||{}),"x-code":code};
+const G="https://api.groq.com/openai/v1";
+function getKey(force){
+  let k=localStorage.gkey||"";
+  if(!k||force){k=(prompt("Paste your Groq API key (gsk_...). It is saved only on this phone.",k)||"").trim();localStorage.gkey=k;}
+  return k;
+}
+async function groq(path,opt){
+  const k=getKey();if(!k)throw new Error("Tap Key and add your Groq API key.");
+  opt.headers={...(opt.headers||{}),Authorization:"Bearer "+k};
   let r;
-  try{r=await fetch(path,opt)}catch{throw new Error("No internet connection. Will retry on the next chunk.")}
-  if(r.status===401){code=prompt("Enter access code")||"";localStorage.code=code;throw new Error("Access code needed — try again.")}
-  const j=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(j.error||"Request failed ("+r.status+")");
-  return j;
+  try{r=await fetch(G+path,opt)}catch{throw new Error("No internet connection. Will retry on the next chunk.")}
+  if(r.status===401)throw new Error("Groq key rejected. Tap Key and paste it again.");
+  if(r.status===429)throw new Error("Free-tier rate limit reached. Wait a minute or pause.");
+  if(!r.ok){let d="";try{d=(await r.json()).error.message}catch{}throw new Error("Service error ("+r.status+"). "+d)}
+  return r.json();
+}
+async function transcribe(blob){
+  const t=(blob.type||"audio/mp4").split(";")[0];
+  const ext=t.includes("mp4")?"mp4":t.includes("ogg")?"ogg":"webm";
+  const f=new FormData();
+  f.append("file",new File([blob],"chunk."+ext,{type:t}));
+  f.append("model","whisper-large-v3");f.append("language","ps");
+  f.append("response_format","verbose_json");f.append("temperature","0");
+  const j=await groq("/audio/transcriptions",{method:"POST",body:f});
+  return (j.segments||[]).filter(s=>s.no_speech_prob<0.6&&s.avg_logprob>-1.2&&s.compression_ratio<2.4).map(s=>s.text.trim()).join(" ").trim();
+}
+async function translate(text,ctx){
+  const target=lang==="en"?"natural, clear English":"natural, conversational Pakistani Roman Urdu written in Latin letters (e.g. 'Tum kaise ho?'). Never use Urdu/Arabic script";
+  const sys="You are a live interpreter for Pashto speech (mostly Pakistani Pashto, informal). The input is automatic speech recognition output and may contain errors or cut-off sentences.\nTranslate the meaning (not word by word) into "+target+".\nRules: keep names, places and numbers exactly; use earlier lines only as context; if a word is unclear write [unclear] instead of guessing; never add information; output ONLY the translation, no notes.";
+  const m=[{role:"system",content:sys}];
+  for(const c of ctx){m.push({role:"user",content:c.ps.slice(0,500)});m.push({role:"assistant",content:c.out.slice(0,500)});}
+  m.push({role:"user",content:text.slice(0,1000)});
+  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"llama-3.3-70b-versatile",messages:m,temperature:0.2,max_tokens:300})});
+  return (j.choices?.[0]?.message?.content||"").trim();
 }
 
 const norm=s=>s.replace(/[\s.,!?؟،۔]+/g," ").trim();
 function process_(blob){
   return (async()=>{
-    let tx;
-    try{tx=await api("/api/transcribe",{method:"POST",headers:{"Content-Type":blob.type||"audio/mp4"},body:blob});}
+    let text;
+    try{text=await transcribe(blob);}
     catch(e){toast(e.message);return}
-    const text=(tx.text||"").trim();
     if(!text)return;                                   // silence / unclear
     const last=items.length?norm(items[items.length-1].ps):"";
     if(norm(text)===last||last.includes(norm(text)))return; // duplicate
     const it={ps:text,tr:"",pending:true};items.push(it);render();
     try{
       const ctx=items.filter(i=>!i.pending&&i.tr).slice(-4).map(i=>({ps:i.ps,out:i.tr}));
-      const r=await api("/api/translate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,lang,context:ctx})});
-      it.tr=r.translation||"[unclear]";it.pending=false;buzz(15);
+      it.tr=(await translate(text,ctx))||"[unclear]";it.pending=false;buzz(15);
     }catch(e){it.tr="⚠ translation failed";it.pending=false;toast(e.message)}
     save();render();
   })();
@@ -147,6 +171,7 @@ async function getMic(){
   }
 }
 async function start(){
+  if(!getKey())return;
   if(!navigator.mediaDevices?.getUserMedia){toast("Microphone needs HTTPS. Open the https:// address of the site.");return}
   if(!await getMic())return;
   listening=true;paused=false;buzz(30);
@@ -160,6 +185,7 @@ function stop(){
   $("micst").textContent="mic: idle";$("micst").className="pill";render();
 }
 
+$("key").onclick=()=>getKey(true);
 $("mic").onclick=()=>listening?stop():start();
 $("pause").onclick=()=>{paused=!paused;render()};
 $("l-roman").onclick=()=>{lang="roman";localStorage.lang=lang;render()};
@@ -177,7 +203,7 @@ document.addEventListener("visibilitychange",async()=>{
   if(!stream||stream.getTracks().some(t=>t.readyState==="ended")){ if(await getMic())cycle(); else stop(); }
   try{wake=await navigator.wakeLock?.request("screen")}catch{}
 });
-fetch("/api/health").then(r=>r.json()).then(j=>{if(!j.ok)toast("Server is missing its GROQ_API_KEY.")}).catch(()=>{});
+if(!localStorage.gkey)toast("First, tap Key and paste your Groq API key.");
 render();
 </script>
 </body>

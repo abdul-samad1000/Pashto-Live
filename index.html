@@ -26,6 +26,7 @@ button.on{background:var(--tx);color:var(--bg)}
 .ps{direction:rtl;text-align:right;color:var(--mut);font-size:.8em;margin-bottom:6px}
 .tr{font-weight:600;line-height:1.35}.tr.pending{opacity:.45}
 .cp{float:right;font-size:12px;padding:3px 8px;margin-left:8px}
+.sp{font-size:12px;font-weight:700;margin-bottom:4px}
 .ms{font-size:11px;color:var(--mut);margin-top:6px;font-weight:400}
 .empty{color:var(--mut);text-align:center;margin-top:30px;padding:0 20px;line-height:1.5}
 #toast{margin:0 14px 6px;color:var(--r);font-size:14px;min-height:18px}
@@ -78,9 +79,11 @@ function render(){
     const d=document.createElement("div");d.className="item";
     const cp=document.createElement("button");cp.className="cp";cp.textContent="Copy";
     cp.onclick=()=>navigator.clipboard?.writeText(it.tr||it.ps).then(()=>buzz(10));
+    const sp=document.createElement("div");sp.className="sp";
+    if(it.spk!=null){sp.textContent="Person "+(it.spk+1);sp.style.color=COLORS[it.spk%6];d.style.borderLeft="5px solid "+COLORS[it.spk%6];}
     const ps=document.createElement("div");ps.className="ps";ps.textContent=it.ps;
     const tr=document.createElement("div");tr.className="tr"+(it.pending?" pending":"");tr.textContent=it.tr||"…";
-    d.append(cp,ps,tr);if(it.ms){const m=document.createElement("div");m.className="ms";m.textContent=it.ms;d.append(m)}f.append(d);
+    d.append(cp,sp,ps,tr);if(it.ms){const m=document.createElement("div");m.className="ms";m.textContent=it.ms;d.append(m)}f.append(d);
   }
   f.scrollTop=f.scrollHeight;
   const m=$("mic");m.classList.toggle("live",listening&&!paused);
@@ -124,8 +127,38 @@ async function translate(text,ctx){
   return (j.choices?.[0]?.message?.content||"").trim();
 }
 
+/* ---- rough speaker labels: voice pitch (F0) clustering, approximate ---- */
+const COLORS=["#22c55e","#3b82f6","#f59e0b","#ec4899","#a855f7","#14b8a6"];
+let actx=null,an=null,abuf=null,pTimer=null,curF0=[],spkC=[],lastSpk=0;
+function pitchNow(){
+  an.getFloatTimeDomainData(abuf);const N=abuf.length,sr=actx.sampleRate;
+  let e=0;for(let i=0;i<N;i++)e+=abuf[i]*abuf[i];
+  if(Math.sqrt(e/N)<0.012)return 0;
+  const lo=Math.floor(sr/400),hi=Math.floor(sr/70),M=N-hi;
+  let r0=0;for(let i=0;i<M;i++)r0+=abuf[i]*abuf[i];
+  let best=0,bl=0;
+  for(let l=lo;l<=hi;l++){let c=0;for(let i=0;i<M;i++)c+=abuf[i]*abuf[i+l];if(c>best){best=c;bl=l}}
+  return best/r0>0.5?sr/bl:0;
+}
+function startPitch(){
+  try{
+    const src=actx.createMediaStreamSource(stream);an=actx.createAnalyser();an.fftSize=2048;
+    abuf=new Float32Array(2048);src.connect(an);
+    pTimer=setInterval(()=>{try{const f=pitchNow();if(f)curF0.push(f)}catch{}},80);
+  }catch{an=null}
+}
+function stopPitch(){clearInterval(pTimer);try{actx&&actx.close()}catch{}actx=null;an=null}
+function median(a){if(!a.length)return 0;a=[...a].sort((x,y)=>x-y);return a[a.length>>1]}
+function assignSpeaker(f0){
+  if(!f0||f0<60)return lastSpk;
+  const c=Math.log2(f0);let bi=-1,bd=9;
+  spkC.forEach((o,i)=>{const d=Math.abs(o.c-c);if(d<bd){bd=d;bi=i}});
+  if(bi>=0&&(bd<=0.25||spkC.length>=6)){const o=spkC[bi];o.c=(o.c*o.n+c)/(o.n+1);o.n=Math.min(o.n+1,10);return lastSpk=bi}
+  spkC.push({c,n:1});return lastSpk=spkC.length-1;
+}
+
 const norm=s=>s.replace(/[\s.,!?؟،۔]+/g," ").trim();
-function process_(blob){
+function process_(blob,f0){
   return (async()=>{
     let text;const t0=performance.now();
     try{text=await transcribe(blob);}
@@ -133,7 +166,7 @@ function process_(blob){
     if(!text)return;                                   // silence / unclear
     const last=items.length?norm(items[items.length-1].ps):"";
     if(norm(text)===last||last.includes(norm(text)))return; // duplicate
-    const it={ps:text,tr:"",pending:true,ms:"listen "+((performance.now()-t0)/1000).toFixed(1)+"s"};
+    const it={spk:assignSpeaker(f0),ps:text,tr:"",pending:true,ms:"listen "+((performance.now()-t0)/1000).toFixed(1)+"s"};
     items.push(it);render();
     // translate in the background so the next chunk is not blocked
     (async()=>{
@@ -160,8 +193,9 @@ function cycle(){
   catch{toast("This browser can't record audio in a supported format.");stop();return}
   const parts=[];
   rec.ondataavailable=e=>e.data.size&&parts.push(e.data);
-  rec.onstop=()=>{const b=new Blob(parts,{type:rec.mimeType});
-    if(listening&&!paused&&b.size>3000)chain=chain.then(()=>process_(b));};
+  const my=[];curF0=my;
+  rec.onstop=()=>{const f0=median(my);const b=new Blob(parts,{type:rec.mimeType});
+    if(listening&&!paused&&b.size>3000)chain=chain.then(()=>process_(b,f0));};
   rec.start();
   setTimeout(()=>{if(rec.state!=="inactive")rec.stop();cycle();},CHUNK_MS);
 }
@@ -179,14 +213,16 @@ async function getMic(){
 }
 async function start(){
   if(!getKey())return;
+  try{actx=new (window.AudioContext||window.webkitAudioContext)();actx.resume&&actx.resume();}catch{actx=null}
   if(!navigator.mediaDevices?.getUserMedia){toast("Microphone needs HTTPS. Open the https:// address of the site.");return}
   if(!await getMic())return;
   listening=true;paused=false;buzz(30);
+  if(actx)startPitch();
   try{wake=await navigator.wakeLock?.request("screen")}catch{}
   cycle();render();
 }
 function stop(){
-  listening=false;paused=false;buzz(30);
+  listening=false;paused=false;buzz(30);stopPitch();
   stream?.getTracks().forEach(t=>t.stop());stream=null;
   try{wake?.release()}catch{}
   $("micst").textContent="mic: idle";$("micst").className="pill";render();
@@ -200,8 +236,8 @@ $("l-en").onclick=()=>{lang="en";localStorage.lang=lang;render()};
 $("fm").onclick=()=>{fs=Math.max(14,fs-2);localStorage.fs=fs;render()};
 $("fp").onclick=()=>{fs=Math.min(48,fs+2);localStorage.fs=fs;render()};
 $("dk").onclick=()=>{localStorage.dark=document.documentElement.classList.contains("dark")?"0":"1";render()};
-$("clr").onclick=()=>{if(!items.length||confirm("Clear the conversation?")){items=[];save();render()}};
-$("copyall").onclick=()=>navigator.clipboard?.writeText(items.map(i=>i.tr||i.ps).join("\n")).then(()=>{buzz(10);toast("")});
+$("clr").onclick=()=>{if(!items.length||confirm("Clear the conversation?")){items=[];spkC=[];lastSpk=0;save();render()}};
+$("copyall").onclick=()=>navigator.clipboard?.writeText(items.map(i=>(i.spk!=null?"Person "+(i.spk+1)+": ":"")+(i.tr||i.ps)).join("\n")).then(()=>{buzz(10);toast("")});
 
 function net(){const on=navigator.onLine;$("net").textContent=on?"online":"offline";$("net").className="pill "+(on?"ok":"bad")}
 addEventListener("online",net);addEventListener("offline",net);net();

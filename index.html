@@ -28,6 +28,9 @@ button.on{background:var(--tx);color:var(--bg)}
 .cp{float:right;font-size:12px;padding:3px 8px;margin-left:8px}
 .sp{font-size:12px;font-weight:700;margin-bottom:4px}
 .ms{font-size:11px;color:var(--mut);margin-top:6px;font-weight:400}
+.said{font-size:.7em;color:var(--mut);margin-bottom:6px}
+.pst{direction:rtl;text-align:right;font-weight:600;line-height:1.6;font-size:1.15em}
+.pl{margin-top:8px;font-size:14px}
 .empty{color:var(--mut);text-align:center;margin-top:30px;padding:0 20px;line-height:1.5}
 #toast{margin:0 14px 6px;color:var(--r);font-size:14px;min-height:18px}
 footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:center;gap:14px}
@@ -49,9 +52,10 @@ footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:cen
   <button id="l-en">English</button>
   <button id="fm">A−</button><button id="fp">A+</button>
   <button id="dk">Dark</button>
-  <button id="clr">Clear</button><button id="key">Key</button><button id="eng"></button>
+  <button id="clr">Clear</button><button id="key">Key</button><button id="eng"></button><button id="mode">Mode: Listen</button>
 </div>
 <div id="feed"></div>
+<div id="speak" style="display:none;flex:1;overflow-y:auto;padding:6px 14px"></div>
 <div id="toast"></div>
 <div class="note">Works only while this screen is on and Safari is in front. Locking the phone stops listening. Screen is kept awake while listening.</div>
 <footer>
@@ -86,7 +90,7 @@ function render(){
     d.append(cp,sp,ps,tr);if(it.ms){const m=document.createElement("div");m.className="ms";m.textContent=it.ms;d.append(m)}f.append(d);
   }
   f.scrollTop=f.scrollHeight;
-  const m=$("mic");m.classList.toggle("live",listening&&!paused);
+  const m=$("mic");m.classList.toggle("live",(listening&&!paused)||recording);
   $("pause").disabled=!listening;$("pause").textContent=paused?"Resume":"Pause";
   m.setAttribute("aria-label",listening?"Stop listening":"Start listening");
 }
@@ -278,11 +282,90 @@ function stop(){
   $("micst").textContent="mic: idle";$("micst").className="pill";render();
 }
 
-$("key").onclick=()=>{getKey(true);if(engine==="eleven")getEKey(true)};
+$("key").onclick=()=>{getKey(true);if(engine==="eleven"||mode==="speak")getEKey(true)};
+/* ---- SPEAK MODE: Urdu/English speech -> Pashto text -> spoken Pashto ---- */
+let mode="listen",recording=false,sRec=null,sStream=null,sParts=[],sCtx=null,sitems=[];
+const ELEVEN_VOICE="JBFqnCBsd6RMkjVDRZzb";
+async function transcribeAny(blob){
+  const t=(blob.type||"audio/mp4").split(";")[0];
+  const ext=t.includes("mp4")?"mp4":t.includes("ogg")?"ogg":"webm";
+  const f=new FormData();
+  f.append("file",new File([blob],"say."+ext,{type:t}));
+  f.append("model","whisper-large-v3");f.append("response_format","verbose_json");f.append("temperature","0");
+  const j=await groq("/audio/transcriptions",{method:"POST",body:f});
+  return (j.segments||[]).filter(s=>s.no_speech_prob<0.6).map(s=>s.text.trim()).join(" ").trim();
+}
+async function toPashto(text){
+  const sys="Translate the user's message (Urdu, Roman Urdu or English) into natural, everyday spoken Pashto as used in Pakistan (Peshawar area), written in Pashto Arabic script with correct Pashto letters (ټ ډ ړ ځ څ ږ ښ ې ۍ ګ ڼ). Keep names and numbers. Output ONLY the Pashto sentence: no Latin letters, no explanation.";
+  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"openai/gpt-oss-120b",messages:[{role:"system",content:sys},{role:"user",content:text.slice(0,600)}],temperature:0.2,reasoning_effort:"low",include_reasoning:false,max_completion_tokens:900})});
+  return (j.choices?.[0]?.message?.content||"").trim();
+}
+async function ttsEleven(text){
+  const k=getEKey();if(!k)throw new Error("Tap Key and add your ElevenLabs API key to hear Pashto spoken.");
+  let r;
+  try{r=await fetch("https://api.elevenlabs.io/v1/text-to-speech/"+ELEVEN_VOICE+"?output_format=mp3_44100_128",{method:"POST",headers:{"xi-api-key":k,"Content-Type":"application/json",Accept:"audio/mpeg"},body:JSON.stringify({text,model_id:"eleven_v3"})})}
+  catch{throw new Error("Could not reach ElevenLabs (no internet, or the browser blocked it).")}
+  if(!r.ok){let d="";try{const j=await r.json();d=j.detail?.message||j.detail?.status||""}catch{}
+    if(r.status===401)throw new Error("ElevenLabs refused the key"+(d?" ("+d+")":"")+". Make a new key with Restrict Key turned OFF and paste it via Key.");
+    if(r.status===402||/quota|credit/i.test(d))throw new Error("ElevenLabs free credits used up. Pashto text is still shown.");
+    throw new Error("ElevenLabs error ("+r.status+"). "+d)}
+  return r.arrayBuffer();
+}
+function renderSpeak(){
+  const el=$("speak");el.style.fontSize=fs+"px";el.innerHTML="";
+  if(!sitems.length){el.innerHTML='<div class="empty">Tap the mic, say something in Urdu or English, tap again to stop.<br>You will see the Pashto and hear it spoken.</div>';return}
+  for(const it of sitems){
+    const d=document.createElement("div");d.className="item";
+    const a=document.createElement("div");a.className="said";a.textContent="You: "+it.said;
+    const p=document.createElement("div");p.className="pst";p.textContent=it.ps||(it.busy?"…":"");
+    d.append(a,p);
+    if(it.url){const b=document.createElement("button");b.className="pl";b.textContent="▶ Play again";
+      b.onclick=()=>{new Audio(it.url).play().catch(()=>toast("Could not play audio."))};d.append(b)}
+    el.append(d);
+  }
+  el.scrollTop=el.scrollHeight;
+}
+async function speakProcess(b){
+  const it={said:"…",ps:"",url:null,busy:true};sitems.push(it);renderSpeak();
+  try{
+    it.said=await transcribeAny(b);
+    if(!it.said){sitems.pop();renderSpeak();toast("Didn't catch that. Try again.");return}
+    renderSpeak();
+    it.ps=await toPashto(it.said);renderSpeak();
+    const buf=await ttsEleven(it.ps);
+    it.url=URL.createObjectURL(new Blob([buf],{type:"audio/mpeg"}));
+    try{
+      const ab=await sCtx.decodeAudioData(buf.slice(0));
+      const src=sCtx.createBufferSource();src.buffer=ab;src.connect(sCtx.destination);src.start();
+    }catch{toast("Tap ▶ Play again to hear it.")}
+  }catch(e){toast(e.message)}
+  it.busy=false;renderSpeak();
+}
+async function speakToggle(){
+  if(recording){recording=false;render();try{sCtx&&sCtx.resume()}catch{}sRec.stop();return}
+  if(listening)stop();
+  if(!getKey())return;
+  try{sCtx=sCtx||new (window.AudioContext||window.webkitAudioContext)();await sCtx.resume();}catch{}
+  try{sStream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,noiseSuppression:true,echoCancellation:true}})}
+  catch(e){toast("Microphone problem: "+e.message);return}
+  sParts=[];const m=pickMime();sRec=new MediaRecorder(sStream,m?{mimeType:m}:{});
+  sRec.ondataavailable=e=>e.data.size&&sParts.push(e.data);
+  sRec.onstop=()=>{sStream.getTracks().forEach(t=>t.stop());const b=new Blob(sParts,{type:sRec.mimeType});
+    if(b.size>2000)speakProcess(b);else toast("Didn't catch anything. Try again.")};
+  sRec.start();recording=true;render();buzz(30);
+}
+function setMode(m){
+  if(listening)stop();
+  mode=m;$("feed").style.display=m==="listen"?"":"none";$("speak").style.display=m==="speak"?"":"none";
+  $("mode").textContent="Mode: "+(m==="speak"?"Speak (to Pashto)":"Listen (Pashto)");
+  if(m==="speak")renderSpeak();
+}
+$("mode").onclick=()=>setMode(mode==="listen"?"speak":"listen");
+
 function engLabel(){$("eng").textContent="Engine: "+(engine==="eleven"?"ElevenLabs":"Groq")}
 $("eng").onclick=()=>{engine=engine==="eleven"?"groq":"eleven";localStorage.engine=engine;if(engine==="eleven"&&!getEKey()){engine="groq";localStorage.engine=engine}engLabel();toast("")};
 engLabel();
-$("mic").onclick=()=>listening?stop():start();
+$("mic").onclick=()=>mode==="speak"?speakToggle():(listening?stop():start());
 $("pause").onclick=()=>{paused=!paused;render()};
 $("l-roman").onclick=()=>{lang="roman";localStorage.lang=lang;render()};
 $("l-en").onclick=()=>{lang="en";localStorage.lang=lang;render()};

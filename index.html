@@ -49,7 +49,7 @@ footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:cen
   <button id="l-en">English</button>
   <button id="fm">A−</button><button id="fp">A+</button>
   <button id="dk">Dark</button>
-  <button id="clr">Clear</button><button id="key">Key</button>
+  <button id="clr">Clear</button><button id="key">Key</button><button id="eng"></button>
 </div>
 <div id="feed"></div>
 <div id="toast"></div>
@@ -144,7 +144,7 @@ function startPitch(){
   try{
     const src=actx.createMediaStreamSource(stream);an=actx.createAnalyser();an.fftSize=2048;
     abuf=new Float32Array(2048);src.connect(an);
-    pTimer=setInterval(()=>{try{const f=pitchNow();if(f)curF0.push(f)}catch{}},80);
+    pTimer=setInterval(()=>{try{const f=pitchNow();if(f)curF0.push([performance.now(),f])}catch{}},80);
   }catch{an=null}
 }
 function stopPitch(){clearInterval(pTimer);try{actx&&actx.close()}catch{}actx=null;an=null}
@@ -158,26 +158,76 @@ function assignSpeaker(f0){
 }
 
 const norm=s=>s.replace(/[\s.,!?؟،۔]+/g," ").trim();
-function process_(blob,f0){
+let engine=localStorage.engine||"groq";
+function getEKey(force){
+  let k=localStorage.ekey||"";
+  if(!k||force){k=(prompt("Paste your ElevenLabs API key (free at elevenlabs.io). Saved only on this phone.",k)||"").trim();localStorage.ekey=k;}
+  return k;
+}
+async function eleven(blob,withLang){
+  const k=getEKey();if(!k)throw new Error("Tap Key and add your ElevenLabs API key.");
+  const t=(blob.type||"audio/mp4").split(";")[0];
+  const ext=t.includes("mp4")?"mp4":t.includes("ogg")?"ogg":"webm";
+  const f=new FormData();
+  f.append("file",new File([blob],"chunk."+ext,{type:t}));
+  f.append("model_id","scribe_v1");f.append("diarize","true");f.append("tag_audio_events","false");
+  f.append("timestamps_granularity","word");
+  if(withLang)f.append("language_code","pus");
+  let r;
+  try{r=await fetch("https://api.elevenlabs.io/v1/speech-to-text",{method:"POST",headers:{"xi-api-key":k},body:f})}
+  catch{throw new Error("Could not reach ElevenLabs (no internet, or the browser blocked the request).")}
+  if(r.status===422&&withLang)return eleven(blob,false);
+  if(r.status===401)throw new Error("ElevenLabs key rejected. Tap Key and paste it again.");
+  if(r.status===429)throw new Error("ElevenLabs rate limit. Wait a moment.");
+  if(!r.ok){let d="";try{const j=await r.json();d=j.detail?.message||j.detail?.status||""}catch{}
+    throw new Error("ElevenLabs error ("+r.status+"). "+d+(r.status===402||/quota|credit/i.test(d)?" Free credits may be used up: switch Engine to Groq.":""))}
+  return r.json();
+}
+// returns [{text,start,end}] grouped by speaker (seconds from chunk start)
+async function transcribeEleven(blob){
+  const j=await eleven(blob,true);
+  const segs=[];let cur=null;
+  for(const w of (j.words||[])){
+    if(w.type==="audio_event")continue;
+    if(!cur||(w.speaker_id!==cur.spk&&w.type==="word")){
+      if(w.type!=="word"&&!cur)continue;
+      cur={spk:w.speaker_id,text:"",start:w.start,end:w.end};segs.push(cur);
+    }
+    cur.text+=w.text;if(w.type==="word")cur.end=w.end;
+  }
+  return segs.map(g=>({text:g.text.trim(),start:g.start,end:g.end})).filter(g=>g.text.length>1);
+}
+
+function process_(blob,samples,t0c){
   return (async()=>{
-    let text;const t0=performance.now();
-    try{text=await transcribe(blob);}
-    catch(e){toast(e.message);return}
-    if(!text)return;                                   // silence / unclear
-    const last=items.length?norm(items[items.length-1].ps):"";
-    if(norm(text)===last||last.includes(norm(text)))return; // duplicate
-    const it={spk:assignSpeaker(f0),ps:text,tr:"",pending:true,ms:"listen "+((performance.now()-t0)/1000).toFixed(1)+"s"};
-    items.push(it);render();
-    // translate in the background so the next chunk is not blocked
-    (async()=>{
-      const t1=performance.now();
-      try{
-        const ctx=items.filter(i=>!i.pending&&i.tr&&i!==it).slice(-4).map(i=>({ps:i.ps,out:i.tr}));
-        it.tr=(await translate(text,ctx))||"[unclear]";buzz(15);
-      }catch(e){it.tr="⚠ translation failed";toast(e.message)}
-      it.pending=false;it.ms+=" · translate "+((performance.now()-t1)/1000).toFixed(1)+"s";
-      save();render();
-    })();
+    const t0=performance.now();
+    let segs;
+    try{
+      if(engine==="eleven")segs=await transcribeEleven(blob);
+      else{const x=await transcribe(blob);segs=x?[{text:x}]:[];}
+    }catch(e){toast(e.message);return}
+    const allF0=median(samples.map(p=>p[1]));
+    for(const sg of segs){
+      const text=sg.text;if(!text)continue;
+      const last=items.length?norm(items[items.length-1].ps):"";
+      if(norm(text)===last||last.includes(norm(text)))continue; // duplicate
+      let f0=allF0;
+      if(sg.start!=null){
+        const part=samples.filter(p=>p[0]>=t0c+sg.start*1000-150&&p[0]<=t0c+sg.end*1000+150).map(p=>p[1]);
+        if(part.length>=2)f0=median(part);
+      }
+      const it={spk:assignSpeaker(f0),ps:text,tr:"",pending:true,ms:"listen "+((performance.now()-t0)/1000).toFixed(1)+"s"};
+      items.push(it);render();
+      (async()=>{
+        const t1=performance.now();
+        try{
+          const ctx=items.filter(i=>!i.pending&&i.tr&&i!==it).slice(-4).map(i=>({ps:i.ps,out:i.tr}));
+          it.tr=(await translate(text,ctx))||"[unclear]";buzz(15);
+        }catch(e){it.tr="⚠ translation failed";toast(e.message)}
+        it.pending=false;it.ms+=" · translate "+((performance.now()-t1)/1000).toFixed(1)+"s";
+        save();render();
+      })();
+    }
   })();
 }
 
@@ -193,9 +243,9 @@ function cycle(){
   catch{toast("This browser can't record audio in a supported format.");stop();return}
   const parts=[];
   rec.ondataavailable=e=>e.data.size&&parts.push(e.data);
-  const my=[];curF0=my;
-  rec.onstop=()=>{const f0=median(my);const b=new Blob(parts,{type:rec.mimeType});
-    if(listening&&!paused&&b.size>3000)chain=chain.then(()=>process_(b,f0));};
+  const my=[];curF0=my;const t0c=performance.now();
+  rec.onstop=()=>{const b=new Blob(parts,{type:rec.mimeType});
+    if(listening&&!paused&&b.size>3000)chain=chain.then(()=>process_(b,my,t0c));};
   rec.start();
   setTimeout(()=>{if(rec.state!=="inactive")rec.stop();cycle();},CHUNK_MS);
 }
@@ -228,7 +278,10 @@ function stop(){
   $("micst").textContent="mic: idle";$("micst").className="pill";render();
 }
 
-$("key").onclick=()=>getKey(true);
+$("key").onclick=()=>{getKey(true);if(engine==="eleven")getEKey(true)};
+function engLabel(){$("eng").textContent="Engine: "+(engine==="eleven"?"ElevenLabs":"Groq")}
+$("eng").onclick=()=>{engine=engine==="eleven"?"groq":"eleven";localStorage.engine=engine;if(engine==="eleven"&&!getEKey()){engine="groq";localStorage.engine=engine}engLabel();toast("")};
+engLabel();
 $("mic").onclick=()=>listening?stop():start();
 $("pause").onclick=()=>{paused=!paused;render()};
 $("l-roman").onclick=()=>{lang="roman";localStorage.lang=lang;render()};

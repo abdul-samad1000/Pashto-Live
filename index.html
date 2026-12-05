@@ -119,7 +119,7 @@ async function translate(text,ctx){
   const m=[{role:"system",content:sys}];
   for(const c of ctx){m.push({role:"user",content:c.ps.slice(0,500)});m.push({role:"assistant",content:c.out.slice(0,500)});}
   m.push({role:"user",content:text.slice(0,1000)});
-  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"llama-3.3-70b-versatile",messages:m,temperature:0.2,max_tokens:300})});
+  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"openai/gpt-oss-120b",messages:m,temperature:0.2,reasoning_effort:"low",include_reasoning:false,max_completion_tokens:700})});
   return (j.choices?.[0]?.message?.content||"").trim();
 }
 

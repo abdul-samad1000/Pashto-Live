@@ -26,6 +26,7 @@ button.on{background:var(--tx);color:var(--bg)}
 .ps{direction:rtl;text-align:right;color:var(--mut);font-size:.8em;margin-bottom:6px}
 .tr{font-weight:600;line-height:1.35}.tr.pending{opacity:.45}
 .cp{float:right;font-size:12px;padding:3px 8px;margin-left:8px}
+.ms{font-size:11px;color:var(--mut);margin-top:6px;font-weight:400}
 .empty{color:var(--mut);text-align:center;margin-top:30px;padding:0 20px;line-height:1.5}
 #toast{margin:0 14px 6px;color:var(--r);font-size:14px;min-height:18px}
 footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:center;gap:14px}
@@ -59,7 +60,7 @@ footer{padding:8px 14px 14px;display:flex;align-items:center;justify-content:cen
 </footer>
 <script>
 const $=id=>document.getElementById(id);
-const CHUNK_MS=4500;
+const CHUNK_MS=4000;
 let lang=localStorage.lang||"roman", fs=+localStorage.fs||24;
 let items=JSON.parse(localStorage.hist||"[]");
 let listening=false,paused=false,stream=null,chain=Promise.resolve(),wake=null;
@@ -79,7 +80,7 @@ function render(){
     cp.onclick=()=>navigator.clipboard?.writeText(it.tr||it.ps).then(()=>buzz(10));
     const ps=document.createElement("div");ps.className="ps";ps.textContent=it.ps;
     const tr=document.createElement("div");tr.className="tr"+(it.pending?" pending":"");tr.textContent=it.tr||"…";
-    d.append(cp,ps,tr);f.append(d);
+    d.append(cp,ps,tr);if(it.ms){const m=document.createElement("div");m.className="ms";m.textContent=it.ms;d.append(m)}f.append(d);
   }
   f.scrollTop=f.scrollHeight;
   const m=$("mic");m.classList.toggle("live",listening&&!paused);
@@ -119,25 +120,31 @@ async function translate(text,ctx){
   const m=[{role:"system",content:sys}];
   for(const c of ctx){m.push({role:"user",content:c.ps.slice(0,500)});m.push({role:"assistant",content:c.out.slice(0,500)});}
   m.push({role:"user",content:text.slice(0,1000)});
-  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"openai/gpt-oss-120b",messages:m,temperature:0.2,reasoning_effort:"low",include_reasoning:false,max_completion_tokens:700})});
+  const j=await groq("/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:"openai/gpt-oss-20b",messages:m,temperature:0.2,reasoning_effort:"low",include_reasoning:false,max_completion_tokens:700})});
   return (j.choices?.[0]?.message?.content||"").trim();
 }
 
 const norm=s=>s.replace(/[\s.,!?؟،۔]+/g," ").trim();
 function process_(blob){
   return (async()=>{
-    let text;
+    let text;const t0=performance.now();
     try{text=await transcribe(blob);}
     catch(e){toast(e.message);return}
     if(!text)return;                                   // silence / unclear
     const last=items.length?norm(items[items.length-1].ps):"";
     if(norm(text)===last||last.includes(norm(text)))return; // duplicate
-    const it={ps:text,tr:"",pending:true};items.push(it);render();
-    try{
-      const ctx=items.filter(i=>!i.pending&&i.tr).slice(-4).map(i=>({ps:i.ps,out:i.tr}));
-      it.tr=(await translate(text,ctx))||"[unclear]";it.pending=false;buzz(15);
-    }catch(e){it.tr="⚠ translation failed";it.pending=false;toast(e.message)}
-    save();render();
+    const it={ps:text,tr:"",pending:true,ms:"listen "+((performance.now()-t0)/1000).toFixed(1)+"s"};
+    items.push(it);render();
+    // translate in the background so the next chunk is not blocked
+    (async()=>{
+      const t1=performance.now();
+      try{
+        const ctx=items.filter(i=>!i.pending&&i.tr&&i!==it).slice(-4).map(i=>({ps:i.ps,out:i.tr}));
+        it.tr=(await translate(text,ctx))||"[unclear]";buzz(15);
+      }catch(e){it.tr="⚠ translation failed";toast(e.message)}
+      it.pending=false;it.ms+=" · translate "+((performance.now()-t1)/1000).toFixed(1)+"s";
+      save();render();
+    })();
   })();
 }
 
